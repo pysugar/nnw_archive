@@ -123,6 +123,8 @@ nnw_archive uninstall-launchd
 - 归档库保留原生镜像表：`articles`、`statuses`、`authors`、`authorsLookup`。
   新版 NetNewsWire 源库可能不再有 `authors` / `authorsLookup` 表；同步会从
   `articles.authors` JSON 字段标准化出作者和文章-作者关联。
+- 同步会为旧归档添加 `articles.attachments` 和 `articles.thumbnailURL`，原样保存新版
+  NetNewsWire 提供的附件元数据和缩略图地址。导入缺少这些列的旧备份时，保留已归档的值。
 - 归档 sidecar 表统一使用 `archive_` 前缀。
 - `archive_source_schemas` 按 hash 保存已接受过的 NetNewsWire 源库 schema payload，
   用于后续 schema 变化 diff。

@@ -1,6 +1,6 @@
 # nnw_archive 项目上下文
 
-> 最后更新：2026-10-24
+> 最后更新：2026-11-23
 > 独立项目：`/opt/foundry/projects/pysugar/nnw_archive`
 >
 > 稳定命令：`bin/nnw_archive`；本机 `/opt/local/bin/nnw_archive` 仅转发
@@ -117,7 +117,8 @@ Prototype `prototypes/rss/nnw_archive.py` 保留作为来源和对照；稳定�
 
 归档库中的原生镜像表：
 
-- `articles`
+- `articles` — 归档 schema v3 增加 `attachments` 和 `thumbnailURL`，保存源库的附件元数据和
+  缩略图地址。导入缺少这些列的旧备份时，保留对应的已归档值。
 - `statuses`
 - `authors` — 源库旧版作者表或新版 `articles.authors` JSON 标准化后的作者记录
 - `authorsLookup` — 源库旧版作者关联表或新版 JSON 派生出的文章-作者关联
@@ -207,6 +208,7 @@ UV_CACHE_DIR=/tmp/uv-cache uv run --no-project /opt/local/.venv/bin/python tests
 - 首次同步插入文章、状态、作者、feed 元数据
 - 新版 NetNewsWire `articles.authors` JSON 作者兼容，以及无作者/坏 JSON 的容错路径
 - 源 schema payload 记录、schema hash 变化 diff、`--allow-schema-change` 接受路径
+- 归档 v2 到 v3 迁移、附件和缩略图字段同步、缺列旧备份兼容
 - 同步幂等和 `last_seen_at`
 - 最新状态覆盖
 - 源库删除文章后历史保留并标记
@@ -217,6 +219,14 @@ UV_CACHE_DIR=/tmp/uv-cache uv run --no-project /opt/local/.venv/bin/python tests
 - 真正只读查询、孤立状态统计、整日日期上限、错误输入和分页越界
 - 相同源库/归档拒绝、畸形 OPML 容错、作者关联替换与历史保留
 - LaunchAgent 元数据参数保留、小时/分钟范围检查
+
+2026-11-23 的独立仓库检查通过 29 项测试。使用与报错中新旧 schema hash 一致的临时库，
+通过本机 `nnw_archive` 入口验证了归档迁移、历史保留、全文搜索和重复同步。
+
+同日，用户在正式归档运行 `nnw_archive sync --allow-schema-change` 完成升级。同步读取
+13,684 篇文章，新增 10,189 篇、更新 425 篇，并更新 10,549 条状态和 59 个订阅源。
+15,024 篇文章标记为已从源库移除，归档继续保留这些历史记录。随后直接运行 `nnw_archive sync`
+成功，再次读取 13,684 篇文章，文章增改、状态和订阅源更新、源库移除标记的计数均为 0。
 
 2026-10-15：24 项专项单元测试通过；浏览器脚本覆盖 10 组场景，包括桌面、深色、
 390px / 320px 窄屏、滚动回归、乱序响应、错误重试和图片回退。

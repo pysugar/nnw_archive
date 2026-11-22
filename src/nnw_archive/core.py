@@ -42,7 +42,7 @@ NATIVE_SOURCE_DB = Path(
 FALLBACK_SOURCE_DB_NAME = "netnewswire.sqlite3"
 DEFAULT_SOURCE_DB = NATIVE_SOURCE_DB
 DEFAULT_LABEL = "local.netnewswire-archive.sync"
-ARCHIVE_SCHEMA_VERSION = "2"
+ARCHIVE_SCHEMA_VERSION = "3"
 LOG_FORMAT = "%(asctime)s %(levelname)s [%(name)s] %(message)s"
 
 logger = logging.getLogger(TOOL_NAME)
@@ -65,6 +65,7 @@ ARTICLE_COLUMNS = [
     "dateModified",
     "searchRowID",
 ]
+OPTIONAL_ARTICLE_COLUMNS = ["attachments", "thumbnailURL"]
 ARTICLE_HASH_COLUMNS = [column for column in ARTICLE_COLUMNS if column != "searchRowID"]
 STATUS_COLUMNS = ["articleID", "read", "starred", "dateArrived"]
 AUTHOR_COLUMNS = ["authorID", "name", "url", "avatarURL", "emailAddress"]
@@ -245,7 +246,9 @@ def ensure_archive_schema(conn: sqlite3.Connection) -> None:
             bannerImageURL TEXT,
             datePublished DATE,
             dateModified DATE,
-            searchRowID INTEGER
+            searchRowID INTEGER,
+            attachments TEXT,
+            thumbnailURL TEXT
         );
 
         CREATE TABLE IF NOT EXISTS statuses (
@@ -376,15 +379,13 @@ def ensure_archive_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
-    conn.execute(
-        """
-        INSERT INTO archive_metadata(key, value)
-        VALUES('archive_schema_version', ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value
-        """,
-        (ARCHIVE_SCHEMA_VERSION,),
-    )
-    conn.commit()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing_columns = table_column_names(conn, "articles")
+        for column in OPTIONAL_ARTICLE_COLUMNS:
+            if column not in existing_columns:
+                conn.execute(f"ALTER TABLE articles ADD COLUMN {column} TEXT")
+        set_metadata(conn, "archive_schema_version", ARCHIVE_SCHEMA_VERSION)
 
 
 def validate_source_schema(conn: sqlite3.Connection) -> None:
@@ -1230,10 +1231,17 @@ def sync_archive(
 
         try:
             with archive:
+                present_article_columns = table_column_names(source, "articles")
+                source_article_columns = ARTICLE_COLUMNS + [
+                    column for column in OPTIONAL_ARTICLE_COLUMNS if column in present_article_columns
+                ]
+                missing_article_columns = [
+                    column for column in OPTIONAL_ARTICLE_COLUMNS if column not in present_article_columns
+                ]
                 articles = [
-                    row_to_dict(row, ARTICLE_COLUMNS)
+                    row_to_dict(row, source_article_columns)
                     for row in source.execute(
-                        f"SELECT {', '.join(ARTICLE_COLUMNS)} FROM articles"
+                        f"SELECT {', '.join(source_article_columns)} FROM articles"
                     )
                 ]
                 statuses = [
@@ -1263,7 +1271,7 @@ def sync_archive(
 
                 for article in articles:
                     status = upsert_if_changed(
-                        archive, "articles", "articleID", ARTICLE_COLUMNS, article
+                        archive, "articles", "articleID", source_article_columns, article
                     )
                     if status == "inserted":
                         result.articles_inserted += 1
@@ -1317,7 +1325,18 @@ def sync_archive(
 
                 for article in articles:
                     article_id = str(article["articleID"])
-                    article_hash = hash_row(article, ARTICLE_HASH_COLUMNS)
+                    # Older sources cannot replace metadata for columns they lack.
+                    if missing_article_columns:
+                        archived_fields = select_row(
+                            archive, "articles", "articleID", article_id, missing_article_columns
+                        )
+                        if archived_fields is not None:
+                            article.update(archived_fields)
+                    # Keep pre-migration hashes valid for articles without this metadata.
+                    hash_columns = ARTICLE_HASH_COLUMNS + [
+                        column for column in OPTIONAL_ARTICLE_COLUMNS if article.get(column) is not None
+                    ]
+                    article_hash = hash_row(article, hash_columns)
                     status_hash = status_hash_by_article.get(article_id, "")
                     existing_meta = archive.execute(
                         """

@@ -511,6 +511,76 @@ class NetNewsWireArchiveTests(unittest.TestCase):
                 str(ctx.exception),
             )
 
+    def test_sync_migrates_v2_archive_and_copies_new_article_columns(self) -> None:
+        attachments = json.dumps([{"url": "https://example.com/episode.mp3"}])
+        thumbnail_url = "https://example.com/thumbnail.jpg"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            source, archive, settings, opml = self.make_modern_fixture(tmpdir, None)
+            first = self.sync(source, archive, settings, opml, "2026-01-01T00:00:00Z")
+            with closing(sqlite3.connect(archive)) as conn, conn:
+                conn.execute("ALTER TABLE articles DROP COLUMN attachments")
+                conn.execute("ALTER TABLE articles DROP COLUMN thumbnailURL")
+                conn.execute("UPDATE archive_metadata SET value = '2' WHERE key = 'archive_schema_version'")
+
+            with closing(sqlite3.connect(source)) as conn, conn:
+                conn.execute("ALTER TABLE articles ADD COLUMN attachments TEXT")
+                conn.execute("ALTER TABLE articles ADD COLUMN thumbnailURL TEXT")
+                conn.execute(
+                    "UPDATE articles SET attachments = ?, thumbnailURL = ?",
+                    (attachments, thumbnail_url),
+                )
+
+            with self.assertRaisesRegex(RuntimeError, "Source schema hash changed"):
+                self.sync(source, archive, settings, opml, "2026-01-02T00:00:00Z")
+            with closing(nnw_archive.connect_readonly(archive)) as conn:
+                self.assertEqual(nnw_archive.get_metadata(conn, "source_schema_hash"), first.source_schema_hash)
+
+            accepted = self.sync(
+                source, archive, settings, opml, "2026-01-02T00:00:00Z", allow_schema_change=True
+            )
+            self.assertEqual(accepted.articles_inserted, 0)
+            self.assertEqual(accepted.articles_updated, 1)
+            with closing(nnw_archive.connect_readonly(archive)) as conn:
+                self.assertEqual(nnw_archive.get_metadata(conn, "archive_schema_version"), "3")
+
+            response = create_app(archive).test_client().get("/api/articles/article-1")
+            self.assertEqual(response.status_code, 200)
+            article = response.get_json()
+            self.assertEqual(article["attachments"], attachments)
+            self.assertEqual(article["thumbnailURL"], thumbnail_url)
+            self.assertEqual(article["created_at"], "2026-01-01T00:00:00Z")
+            self.assertEqual(article["updated_at"], "2026-01-02T00:00:00Z")
+
+            repeated = self.sync(source, archive, settings, opml, "2026-01-03T00:00:00Z")
+            self.assertEqual(repeated.source_schema_hash, accepted.source_schema_hash)
+            self.assertEqual(repeated.articles_updated, 0)
+
+    def test_sync_preserves_article_metadata_when_an_older_source_lacks_a_column(self) -> None:
+        attachments = json.dumps([{"url": "https://example.com/episode.mp3"}])
+        thumbnail_url = "https://example.com/thumbnail.jpg"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            source, archive, settings, opml = self.make_modern_fixture(tmpdir, None)
+            with closing(sqlite3.connect(source)) as conn, conn:
+                conn.execute("ALTER TABLE articles ADD COLUMN attachments TEXT")
+                conn.execute("ALTER TABLE articles ADD COLUMN thumbnailURL TEXT")
+                conn.execute(
+                    "UPDATE articles SET attachments = ?, thumbnailURL = ?",
+                    (attachments, thumbnail_url),
+                )
+            self.sync(source, archive, settings, opml, "2026-01-01T00:00:00Z")
+
+            with closing(sqlite3.connect(source)) as conn, conn:
+                conn.execute("ALTER TABLE articles DROP COLUMN attachments")
+                conn.execute("UPDATE articles SET thumbnailURL = NULL")
+            result = self.sync(
+                source, archive, settings, opml, "2026-01-02T00:00:00Z", allow_schema_change=True
+            )
+
+            article = nnw_archive.get_article(archive, "article-1")
+            self.assertEqual(result.articles_updated, 1)
+            self.assertEqual(article["attachments"], attachments)
+            self.assertIsNone(article["thumbnailURL"])
+
     def test_sync_is_idempotent_but_keeps_seen_timestamp_current(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             source, archive, feed_settings, opml = self.make_fixture(tmpdir)
