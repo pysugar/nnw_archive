@@ -1,0 +1,32 @@
+{
+  "contract": "nnw.capture.v1",
+  "request_id": "0123456789abcdef0123456789abcdef",
+  "intent": "collect",
+  "article": {
+    "contract": "nnw.article.v1",
+    "article_id": "demo-001",
+    "source_key": "nnw_archive:demo-001",
+    "revision": "0b78130b5cc9ef5155cdd77a0c12f4a21c5711615594bb61933674f5c579520c",
+    "title": "A reading archive",
+    "original_url": "https://example.com/articles/reading",
+    "archive_url": "http://127.0.0.1:8765/#article=demo-001",
+    "feed_title": "Sample Feed",
+    "authors": [
+      "Alex"
+    ],
+    "published_at": "2026-12-27T01:00:00Z",
+    "arrived_at": "2026-12-27T01:01:00Z",
+    "retained": false,
+    "content": {
+      "source": "contentHTML",
+      "markdown": "A good notebook helps you revisit an idea long after the original page is gone.\n\n## Returning to the source\n\nSee the [notebook](https://example.com/notes).",
+      "sha256": "cc22c7c6fd3a3b22e32c57f771b0cd289afb3e7ce39216b0e12935cbffd0478b"
+    },
+    "attachments": [
+      {
+        "title": "Audio",
+        "url": "https://example.com/sample.mp3"
+      }
+    ]
+  }
+}

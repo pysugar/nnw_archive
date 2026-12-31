@@ -8,7 +8,12 @@ version = "0.1.0"
 description = "Long-term NetNewsWire archive with a read-only search and reading UI"
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = ["click>=8.3.3", "flask>=3.1.3"]
+dependencies = [
+    "beautifulsoup4>=4.12,<5",
+    "click>=8.3.3",
+    "flask>=3.1.3",
+    "markdownify>=1.2,<2",
+]
 
 [project.optional-dependencies]
 browser = ["playwright>=1.58.0"]

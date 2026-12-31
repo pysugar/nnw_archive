@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NetNewsWire Archive and PKM v1",
+  "oneOf": [
+    { "$ref": "#/$defs/article" },
+    { "$ref": "#/$defs/capture" },
+    { "$ref": "#/$defs/receipt" }
+  ],
+  "$defs": {
+    "digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "requestId": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
+    "webUrl": { "type": "string", "pattern": "^https?://[^\\s]+$" },
+    "timestamp": { "type": ["string", "null"], "format": "date-time" },
+    "content": {
+      "type": "object",
+      "required": ["source", "markdown", "sha256"],
+      "properties": {
+        "source": { "enum": ["contentHTML", "contentText", "markdown", "summary", "none"] },
+        "markdown": { "type": "string" },
+        "sha256": { "$ref": "#/$defs/digest" }
+      }
+    },
+    "attachment": {
+      "type": "object",
+      "required": ["title", "url"],
+      "properties": {
+        "title": { "type": ["string", "null"] },
+        "url": { "$ref": "#/$defs/webUrl" }
+      }
+    },
+    "article": {
+      "type": "object",
+      "required": [
+        "contract", "article_id", "source_key", "revision", "title", "original_url", "archive_url",
+        "feed_title", "authors", "published_at", "arrived_at", "retained", "content", "attachments"
+      ],
+      "properties": {
+        "contract": { "const": "nnw.article.v1" },
+        "article_id": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "source_key": { "type": "string", "pattern": "^nnw_archive:" },
+        "revision": { "$ref": "#/$defs/digest" },
+        "title": { "type": "string", "minLength": 1 },
+        "original_url": { "anyOf": [{ "$ref": "#/$defs/webUrl" }, { "type": "null" }] },
+        "archive_url": { "$ref": "#/$defs/webUrl" },
+        "feed_title": { "type": ["string", "null"] },
+        "authors": { "type": "array", "items": { "type": "string" } },
+        "published_at": { "$ref": "#/$defs/timestamp" },
+        "arrived_at": { "$ref": "#/$defs/timestamp" },
+        "retained": { "type": "boolean" },
+        "content": { "$ref": "#/$defs/content" },
+        "attachments": { "type": "array", "items": { "$ref": "#/$defs/attachment" } }
+      }
+    },
+    "capture": {
+      "type": "object",
+      "required": ["contract", "intent", "request_id", "article"],
+      "properties": {
+        "contract": { "const": "nnw.capture.v1" },
+        "intent": { "const": "collect" },
+        "request_id": { "$ref": "#/$defs/requestId" },
+        "article": { "$ref": "#/$defs/article" }
+      }
+    },
+    "receipt": {
+      "type": "object",
+      "required": ["contract", "request_id", "status"],
+      "properties": {
+        "contract": { "const": "nnw.receipt.v1" },
+        "request_id": { "$ref": "#/$defs/requestId" },
+        "status": { "enum": ["created", "duplicate", "rejected"] },
+        "kind": { "enum": ["bookmark", "note", "article"] },
+        "item_id": { "type": "string", "pattern": "^[a-zA-Z0-9_.:-]{1,160}$" },
+        "code": { "enum": ["vault_unavailable", "conflict", "too_large", "unsupported", "declined", "busy"] }
+      },
+      "if": { "properties": { "status": { "const": "rejected" } } },
+      "then": { "required": ["code"] },
+      "else": { "required": ["kind", "item_id"] }
+    }
+  }
+}

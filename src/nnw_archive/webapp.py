@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
-from flask import Flask, jsonify, render_template, request
+from threading import Lock
+
+from flask import Flask, jsonify, make_response, render_template, request
 from werkzeug.exceptions import HTTPException
 
 from . import core
+from .pkm_api import api as pkm_api
+from .pkm_cli import ArticleCLI
+from .pkm_contract import revision
+from .pkm_jobs import CaptureJobs
+from .pkm_receiver import LocalReceiver
 
 
 def int_arg(name: str, default: int, *, minimum: int, maximum: int) -> int:
@@ -22,9 +30,16 @@ def bool_arg(name: str) -> bool | None:
     return core.bool_from_param(value)
 
 
-def create_app(archive_db: Path) -> Flask:
+def create_app(archive_db: Path, *, pkm_transport: str | None = None, pkm_cli: ArticleCLI | None = None) -> Flask:
     app = Flask(__name__)
     app.config["ARCHIVE_DB"] = archive_db
+    transport = os.environ.get("NNW_PKM_TRANSPORT", "cli") if pkm_transport is None else pkm_transport
+    if transport == "socket":
+        app.extensions["pkm_receiver"] = LocalReceiver(archive_db.parent)
+        app.extensions["pkm_capture_lock"] = Lock()
+    elif transport == "cli":
+        app.extensions["pkm_jobs"] = CaptureJobs(archive_db, pkm_cli or ArticleCLI.from_environment())
+    app.register_blueprint(pkm_api)
 
     @app.errorhandler(Exception)
     def handle_error(exc: Exception):
@@ -37,7 +52,9 @@ def create_app(archive_db: Path) -> Flask:
 
     @app.route("/")
     def index():
-        return render_template("index.html")
+        response = make_response(render_template("index.html", pkm_cli=transport != "socket"))
+        response.headers["X-Frame-Options"] = "DENY"
+        return response
 
     @app.route("/api/stats")
     def api_stats():
@@ -72,6 +89,7 @@ def create_app(archive_db: Path) -> Flask:
         article = core.get_article(app.config["ARCHIVE_DB"], article_id)
         if article is None:
             return jsonify({"error": "article not found"}), 404
+        article["pkm_revision"] = revision(article)
         return jsonify(article)
 
     return app
