@@ -1,6 +1,6 @@
 # nnw_archive 项目上下文
 
-> 最后更新：2026-11-23
+> 最后更新：2026-12-29
 > 独立项目：`/opt/foundry/projects/pysugar/nnw_archive`
 >
 > 稳定命令：`bin/nnw_archive`；本机 `/opt/local/bin/nnw_archive` 仅转发
@@ -42,11 +42,22 @@ src/nnw_archive/
 ├── cli.py                  # Click entry point and LaunchAgent configuration
 ├── core.py                 # Archive sync, SQLite schema and queries
 ├── webapp.py               # Read-only Flask routes
+├── pkm_api.py              # Loopback-only export and explicit capture action
+├── pkm_contract.py         # Stable single-article projection and Markdown
+├── pkm_cli.py              # PKM article CLI v1 and validated receipts
+├── pkm_jobs.py             # Bounded in-memory capture queue and status
+├── pkm_quality.py          # RSS completeness checks
+├── pkm_receiver.py         # Opt-in legacy Unix socket
 ├── templates/index.html    # Application shell
 └── static/
     ├── style.css           # Responsive library and reader layout
-    ├── app.js              # Search, selection and sanitized article documents
-    └── reader.js           # Sandboxed image fallback and reading preferences
+    ├── app.js              # Filters, URL state, pagination and keyboard navigation
+    ├── article.js          # Sanitized article HTML, metadata and attachment links
+    ├── pkm.js              # Browser-only PKM bookmarks and Markdown notes
+    ├── capture.js          # Transport selection and legacy socket UI
+    ├── capture-cli.js      # Asynchronous submissions and recent results
+    ├── capture.css         # Capture feedback and recent results dialog
+    └── reader.js           # Sandboxed media, preferences, search and selection
 ```
 
 `bin/nnw_archive` 通过 uv 调用所选解释器，保留调用目录和参数，不同步依赖。
@@ -87,9 +98,10 @@ Prototype `prototypes/rss/nnw_archive.py` 保留作为来源和对照；稳定�
 
 - `click` — CLI
 - `flask` — Web UI
+- `beautifulsoup4` 和 `markdownify` — 单篇归档 HTML 转 Markdown
 - Python 标准库 `sqlite3` backup API、`plistlib`、`xml.etree.ElementTree`
 
-`pyproject.toml` 已声明 `click>=8.3.3` 和 `flask>=3.1.3`。
+依赖及锁定版本见 `pyproject.toml` 和 `uv.lock`。
 
 ## 3. 同步语义
 
@@ -152,6 +164,9 @@ Prototype `prototypes/rss/nnw_archive.py` 保留作为来源和对照；稳定�
 - `GET /api/feeds`
 - `GET /api/search?page=1&page_size=50&q=...`
 - `GET /api/articles/<articleID>`
+- `GET /api/integrations/pkm/v1`
+- `GET /api/integrations/pkm/v1/article?article_id=…`
+- `GET /api/integrations/pkm/v1/captures`
 
 `/api/search` 返回：
 
@@ -165,21 +180,34 @@ Prototype `prototypes/rss/nnw_archive.py` 保留作为来源和对照；稳定�
 }
 ```
 
-支持过滤：`q`、`feed_id`、`folder`、`starred`、`unread`、`from`、`to`。
+支持过滤 `q`、`title_only`、`feed_id`、`folder`、`starred`、`unread`、`retained`、`from`、`to`。
+`order` 支持 `newest`（默认）和 `oldest`。`locate` 按文章 ID 定位过滤结果中的页，优先于页码。
 `to=YYYY-MM-DD` 包含整个 UTC 日期；时间戳或完整 ISO 时间仍按精确上限包含。
 无效日期、非有限时间戳和反向范围返回 JSON 400。越界页码收敛到实际末页。
 文章列表额外提供去除 HTML 的 `excerpt`，不返回临时截取字段。
 
-当前 UI：
+查询路径
 
-- 桌面固定视口两栏：列表、阅读正文独立滚动；切换文章重置正文，保留列表位置。
-- 760px 及以下显示独立列表/阅读页；返回列表保留位置。
-- 中文界面、摘要、来源/日期/状态、原文入口、文件夹/订阅源/日期筛选。
-- 未读和星标可组合；筛选、翻页清空旧文章选择，列表滚动回到顶部。
-- 请求使用 `AbortController` 与版本号，防止旧搜索/旧文章响应覆盖新选择。
-- 加载、无结果、失败重试、当前选中状态；订阅源失败不阻断搜索。
-- 深浅主题和 15–23px 正文字号保存在 localStorage；偏好变化不重置阅读进度。
-- `/` 聚焦搜索；窄屏主页面按 `Escape` 或点击返回按钮回到列表。
+- `_candidates()` 只投影 ID 和排序时间。`_search_rows()` 在一次只读查询里完成计数、定位、收敛越界页码和读取当页详情，避免大段 HTML 参与全库排序。日期相同时按 ID 同向排序。
+- 普通英文词保留 FTS5 查询。默认 tokenizer 把相邻汉字当成一个词，有中日韩文字时按空格拆词，在索引的标题和正文中做字面包含匹配。空索引正文按需从源文章的归档 HTML 提取。只查标题时直接匹配标题。
+- `html_to_text()` 支持去掉外层 CDATA，忽略脚本和样式。只影响当前查询预览及今后新增或内容有变化的搜索文档。没有修改归档 schema，也不要求重建历史 FTS。
+
+界面与交互
+
+- 桌面固定视口两栏，列表、正文独立滚动。初始星标回顾只读列表摘要，选中后加载正文。760px 及以下使用独立列表和阅读页。
+- 筛选、排序、页码与文章 ID 使用 URL 片段。切换文章重置阅读区，手动翻页或改变筛选清空旧选择。复制归档链接仅携带文章 ID，重新打开会定位到其当前所在页。
+- 查询与文章加载使用 `AbortController` 和请求身份检查。深浅主题、15–23px 正文字号、列表密度和每页篇数存于 localStorage。
+- `/` 聚焦搜索，`J/K` 前后切换文章，`N/Shift+N` 在正文中查找，`Esc` 返回列表，`?` 查看帮助。正文使用 CSS Highlights，最多标记 2,000 处，按文本节点定位。
+
+PKM 协同
+
+- [接入契约 v1](../integrations/pkm-v1.md) 保留单篇 GET。阅读器默认使用 PKM CLI 0.1.1 起提供的 `pkm.article.capture.v1`，仅显式选用 `NNW_PKM_TRANSPORT=socket` 时走旧 `nnw.capture.v1`。不自动切换通道。
+- `POST /api/integrations/pkm/v1/capture` 核对本机来源、文章 ID 和版本。CLI 任务异步排队，串行执行，重复提交合并。优先原站 URL，PKM 自行抓取、保存配图、去重和管理版本。成功或命中缓存即结束。地址非法或被过滤时停止。两个地址字段均为空时才直接判断归档。
+- 0.1.1 和 0.1.2rc1 使用相同 v1 回执，旧实现可能把本地故障也报为 `capture_failed`。默认关闭原站失败后的来源切换。只有本机明确指定已验证的 `NNW_PKM_CLI` 并设置 `NNW_PKM_ALLOW_FALLBACK=1`，原 URL 调用收到可信且匹配的退出码 1、`error/capture_failed`、`retryable=true`，才重读同一修订并评估兜底。`retryable` 本身不授权换来源或重放。
+- `pkm_quality.py` 同时检查 Markdown 和清洗前 HTML 的限制声明。明确节选、试读和付费限制优先于篇幅。仅 `full` 自动提交。`POST /api/integrations/pkm/v1/capture/archive` 仅确认同一修订的 `review/uncertain`，保存时标题注明完整性未确认。提交 Markdown 前再次检查修订。阅读器以任务号区分同一修订的不同尝试。
+- 仅在校验 CLI 退出码、`pkm.article.receipt.v1` 和版本信息后报告确认。刷新只读状态，服务重启不重放。归档服务不读写 Vault、调用模型或启动桌面版。缺少 CLI 时仍能独立浏览、搜索和导出。
+- 复制收藏首行为 `URL 标题`，后续为来源、归档链接和选区或正文。PKM 按链接去重。超出收藏正文上限时提示改用整篇笔记。
+- 整篇导出使用 `type: note`、ULID、创建时间、来源和 NetNewsWire 标签。只使用已清洗的 HTML，图片和附件保存外部链接。通过用户选定的单个文件或下载完成。详见[收录操作](../manuals/nnw_archive.md#收录到-pkm)。
 
 正文与图片：
 
@@ -190,7 +218,7 @@ Prototype `prototypes/rss/nnw_archive.py` 保留作为来源和对照；稳定�
 - 机器之心已实测：`image.jiqizhixin.com` 无来源请求返回 403，保存的微信 `data-src`
   可直接访问；不增加图片代理或改写归档数据。
 - iframe 保持 opaque origin（不允许 `allow-same-origin`），仅允许带随机 CSP nonce 的
-  自有 `reader.js` 处理图片和偏好。文章脚本、事件属性、外部样式、嵌套 iframe 被移除；
+  自有 `reader.js` 处理图片、偏好、进度、选区和文内查找。文章脚本、事件属性、外部样式、嵌套 iframe 被移除；
   CSP 不允许其他脚本和动态 eval。父子窗口通信校验来源窗口，子窗口同时校验父页面 origin。
 
 ## 6. 测试和验证
@@ -219,6 +247,12 @@ UV_CACHE_DIR=/tmp/uv-cache uv run --no-project /opt/local/.venv/bin/python tests
 - 真正只读查询、孤立状态统计、整日日期上限、错误输入和分页越界
 - 相同源库/归档拒绝、畸形 OPML 容错、作者关联替换与历史保留
 - LaunchAgent 元数据参数保留、小时/分钟范围检查
+
+2026-12-29 的 [归档完整性与 CLI 兼容验收](../reviews/pkm-archive-quality-2026-12-29.md) 记录两例误收的前后对照、分类表、候选 CLI、旧版模拟、并发与同步变更。测试不要求安装或替换 CLI。当前工作树的默认兜底策略以此为准。
+
+2026-12-28 的 [CLI 隔离验收](../reviews/pkm-cli-2026-12-28.md) 覆盖桌面版退出时的公开网页、配图、旧策略下的 Markdown 兜底、摘要保护、并发与超时，以及已安装 build 47 引擎回读。
+
+2026-12-27 的独立检查通过 45 项单元测试。浏览器脚本使用可选 `--pkm-root`、临时接收器与一次性 Vault，验证一键收录、去重、长文、离线翻译输入预检、异常回执、手动记录、笔记及回链。完整运行共 22 组检查。[走查与验收记录](../reviews/nnw-archive-2026-12-27.md)。
 
 2026-11-23 的独立仓库检查通过 29 项测试。使用与报错中新旧 schema hash 一致的临时库，
 通过本机 `nnw_archive` 入口验证了归档迁移、历史保留、全文搜索和重复同步。
