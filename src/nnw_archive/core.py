@@ -19,6 +19,7 @@ import logging
 import math
 import os
 import plistlib
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -31,7 +32,6 @@ from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 TOOL_NAME = "nnw_archive"
@@ -773,8 +773,19 @@ class HTMLTextExtractor(html.parser.HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.parts: list[str] = []
+        self.skip = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"script", "style", "noscript"}:
+            self.skip += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.skip and tag in {"script", "style", "noscript"}:
+            self.skip -= 1
 
     def handle_data(self, data: str) -> None:
+        if self.skip:
+            return
         text = data.strip()
         if text:
             self.parts.append(text)
@@ -788,7 +799,12 @@ def html_to_text(content_html: str | None) -> str:
         return ""
     parser = HTMLTextExtractor()
     try:
-        parser.feed(content_html)
+        # Previews may end before the closing CDATA marker.
+        markup = content_html.strip()
+        if markup.startswith("<![CDATA["):
+            markup = markup[9:].removesuffix("]]>")
+        parser.feed(markup)
+        parser.close()
     except Exception:
         return ""
     return parser.get_text()
@@ -1495,36 +1511,84 @@ def quote_fts_query(query: str) -> str:
     return " AND ".join(f'"{token}"' for token in tokens)
 
 
-def search_conditions(
+# FTS5's default tokenizer treats a run of Han characters as one word.
+_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff\U00020000-\U000323af]")
+
+
+def _text_condition(q: str, *, title_only: bool, fallback: bool) -> tuple[str, list[str]]:
+    terms = list(dict.fromkeys(q.split()))
+    if len(terms) > 64:
+        raise ValueError("请缩短搜索词，最多可同时搜索 64 个词。")
+    if not title_only and not fallback and not _CJK.search(q):
+        return "a.articleID IN (SELECT articleID FROM archive_search WHERE archive_search MATCH ?)", [quote_fts_query(q)]
+
+    # Use literal substring matching for unsegmented text. Keep %, _ and quotes literal.
+    fields = ["a.title"]
+    if not title_only:
+        if fallback:
+            fields += ["a.summary", "a.contentText", "a.markdown", "nnw_text(a.contentHTML)"]
+        else:
+            # Older archives can have empty indexed text for CDATA-wrapped HTML.
+            fields = ["d.title", """COALESCE(NULLIF(d.body, ''), (
+                SELECT nnw_text(raw.contentHTML) FROM articles raw WHERE raw.articleID = d.articleID
+            ))"""]
+    clauses, params = [], []
+    for term in terms:
+        fold = term.lower() != term.upper()
+        values = [f"lower({field})" if fold else field for field in fields]
+        clauses.append("(" + " OR ".join(f"instr({field}, ?)" for field in values) + ")")
+        params.extend([term.lower() if fold else term] * len(values))
+    condition = " AND ".join(clauses)
+    if not title_only and not fallback:
+        condition = f"a.articleID IN (SELECT d.articleID FROM archive_search d WHERE {condition})"
+    return condition, params
+
+
+def _candidates(
     *,
     q: str = "",
     feed_id: str | None = None,
     folder: str | None = None,
     starred: bool | None = None,
     unread: bool | None = None,
+    retained: bool | None = None,
+    title_only: bool = False,
     date_from: str | None = None,
     date_to: str | None = None,
-) -> tuple[list[str], list[Any]]:
+    fallback: bool = False,
+) -> tuple[str, list[Any], bool]:
     params: list[Any] = []
-    where = ["1 = 1"]
-
+    where: list[str] = []
+    joins = ""
+    # The covering articles index supplies both the ID and publication date. Most
+    # rows have a date, so defer looking up the arrival date until it is needed.
+    stamp = "COALESCE(a.datePublished, (SELECT dateArrived FROM statuses WHERE articleID = a.articleID), 0)"
     if q.strip():
-        where.append(
-            "a.articleID IN (SELECT articleID FROM archive_search WHERE archive_search MATCH ?)"
-        )
-        params.append(quote_fts_query(q))
+        condition, args = _text_condition(q, title_only=title_only, fallback=fallback)
+        where.append(condition)
+        params.extend(args)
     if feed_id:
         where.append("a.feedID = ?")
         params.append(feed_id)
     if folder:
-        where.append("COALESCE(f.folder_path, '') = ?")
+        where.append("a.feedID IN (SELECT feedID FROM archive_feeds WHERE folder_path = ?)")
         params.append(folder)
-    if starred is not None:
-        where.append("COALESCE(s.starred, 0) = ?")
-        params.append(1 if starred else 0)
-    if unread is not None:
-        where.append("COALESCE(s.read, 0) = ?")
-        params.append(0 if unread else 1)
+    if starred:
+        where.append("a.articleID IN (SELECT articleID FROM statuses WHERE starred = 1)")
+    if unread is not None or starred is False:
+        joins = "LEFT JOIN statuses s ON s.articleID = a.articleID"
+        stamp = "COALESCE(a.datePublished, s.dateArrived, 0)"
+        if starred is False:
+            where.append("COALESCE(s.starred, 0) = 0")
+        if unread is not None:
+            where.append("COALESCE(s.read, 0) = ?")
+            params.append(0 if unread else 1)
+    if retained is not None:
+        operator = "EXISTS" if retained else "NOT EXISTS"
+        where.append(
+            f"{operator} (SELECT 1 FROM archive_article_meta m "
+            "WHERE m.articleID = a.articleID AND m.source_deleted_at IS NOT NULL)"
+        )
 
     from_ts = parse_date_filter(date_from)
     to_ts = parse_date_filter(date_to)
@@ -1536,176 +1600,151 @@ def search_conditions(
     ):
         raise ValueError("Start date must not be after end date")
     if from_ts is not None:
-        where.append("COALESCE(a.datePublished, s.dateArrived, 0) >= ?")
+        where.append(f"{stamp} >= ?")
         params.append(from_ts)
     if to_ts is not None:
         operator = "<" if date_only_end else "<="
-        where.append(f"COALESCE(a.datePublished, s.dateArrived, 0) {operator} ?")
+        where.append(f"{stamp} {operator} ?")
         params.append(to_ts)
 
-    return where, params
+    condition = "WHERE " + " AND ".join(where) if where else ""
+    return f"SELECT a.articleID, {stamp} AS stamp FROM articles a {joins} {condition}", params, bool(where)
 
 
-def fallback_search_where(where: list[str], params: list[Any], q: str) -> tuple[list[str], list[Any]]:
-    fallback_where = [
+def _excerpt(row: dict[str, Any], q: str) -> str:
+    preview = html_to_text(row.pop("preview_source"))
+    if not q.strip():
+        return preview[:240]
+    # Pick a passage near a hit, even when the feed supplied an unrelated summary.
+    sources = (
+        row.pop("contentText"), row.pop("markdown"),
+        html_to_text(row.pop("contentHTML")), html_to_text(row.get("summary")),
+    )
+    words = [word.lower() for word in q.split()]
+    for text in sources:
+        if not text:
+            continue
+        lower = text.lower()
+        hit = min((i for word in words if (i := lower.find(word)) >= 0), default=-1)
+        if hit >= 0:
+            start = max(0, hit - 22)
+            return ("…" if start else "") + " ".join(text[start:start + 240].split())
+    return preview[:240]
+
+
+@dataclass
+class _ArticlePage:
+    total: int
+    offset: int
+    items: list[dict[str, Any]]
+
+
+def _search_rows(
+    archive_db: Path, filters: dict[str, Any], *, limit: int, offset: int = 0,
+    order: str = "newest", clamp: bool = False, locate: str | None = None,
+) -> _ArticlePage:
+    if order not in {"oldest", "newest"}:
+        raise ValueError("Invalid sort order")
+    direction = "ASC" if order == "oldest" else "DESC"
+    q = filters.get("q", "").strip()
+    content = "a.contentText, a.markdown, a.contentHTML," if q else ""
+
+    def execute(conn: sqlite3.Connection, *, fallback: bool = False) -> list[sqlite3.Row]:
+        candidates, args, filtered = _candidates(**filters, fallback=fallback)
+        if not limit:
+            return conn.execute(f"SELECT COUNT(*) AS total FROM ({candidates})", args).fetchall()
+        # Count and select IDs from a single snapshot. Sort only these two small
+        # columns, then load the payload for at most one page of articles.
+        count_source = "candidates" if filtered else "articles"
+        materialize = "MATERIALIZED" if filtered and sqlite3.sqlite_version_info >= (3, 35) else ""
+        if locate:
+            # A bookmark remains valid after new arrivals shift the article to a different page.
+            before = ">" if order == "newest" else "<"
+            offset_sql = f"""(SELECT COUNT(*) / ? * ?
+                FROM (SELECT stamp, articleID FROM candidates WHERE articleID = ?) target
+                CROSS JOIN candidates c
+                WHERE (c.stamp, c.articleID) {before} (target.stamp, target.articleID))"""
+            args.extend([limit, limit, locate])
+        elif clamp:
+            offset_sql = "MIN(?, MAX(0, (total - 1) / ?) * ?)"
+            args.extend([offset, limit, limit])
+        else:
+            offset_sql = "?"
+            args.append(offset)
+        sql = f"""
+            WITH candidates AS {materialize} ({candidates}),
+            tally AS (SELECT COUNT(*) AS total FROM {count_source}),
+            bounds AS (SELECT total, {offset_sql} AS first_row FROM tally),
+            picked AS (
+                SELECT articleID, stamp FROM candidates
+                ORDER BY stamp {direction}, articleID {direction}
+                LIMIT ? OFFSET (SELECT first_row FROM bounds)
+            )
+            SELECT bounds.total, bounds.first_row, a.articleID, a.feedID, a.title, a.url, a.externalURL, a.summary,
+                a.imageURL, a.bannerImageURL, a.datePublished, a.dateModified, {content}
+                SUBSTR(COALESCE(NULLIF(a.summary, ''), NULLIF(a.contentText, ''),
+                    NULLIF(a.markdown, ''), a.contentHTML), 1, 1600) AS preview_source,
+                s.read, s.starred, s.dateArrived,
+                f.display_name AS feedTitle, f.feedURL, f.folder_path,
+                m.created_at, m.updated_at, m.last_seen_at, m.source_deleted_at
+            FROM picked p
+            JOIN articles a ON a.articleID = p.articleID
+            LEFT JOIN statuses s ON s.articleID = p.articleID
+            LEFT JOIN archive_feeds f ON f.feedID = a.feedID
+            LEFT JOIN archive_article_meta m ON m.articleID = a.articleID
+            CROSS JOIN bounds
+            ORDER BY p.stamp {direction}, p.articleID {direction}
         """
-        LOWER(
-            COALESCE(a.title, '') || ' ' ||
-            COALESCE(a.summary, '') || ' ' ||
-            COALESCE(a.contentText, '') || ' ' ||
-            COALESCE(a.markdown, '')
-        ) LIKE ?
-        """
-    ]
-    fallback_where.extend(condition for condition in where if "archive_search" not in condition)
-    return fallback_where, [f"%{q.lower()}%"] + params[1:]
+        args.append(limit)
+        return conn.execute(sql, args).fetchall()
+
+    conn = connect_readonly(archive_db)
+    try:
+        conn.create_function("nnw_text", 1, html_to_text)
+        try:
+            rows = execute(conn)
+        except sqlite3.OperationalError as exc:
+            if not q or not any(token in str(exc).lower() for token in ("archive_search", "fts5")):
+                raise
+            rows = execute(conn, fallback=True)
+        total = int(rows[0]["total"]) if rows else 0
+        first = int(rows[0]["first_row"]) if limit and rows else 0
+        items = [dict(row) for row in rows] if limit else []
+        for item in items:
+            item.pop("total")
+            item.pop("first_row")
+            item["excerpt"] = _excerpt(item, q)
+        return _ArticlePage(total, first, items)
+    finally:
+        conn.close()
 
 
 def search_articles(
-    archive_db: Path,
-    *,
-    q: str = "",
-    feed_id: str | None = None,
-    folder: str | None = None,
-    starred: bool | None = None,
-    unread: bool | None = None,
-    date_from: str | None = None,
-    date_to: str | None = None,
-    limit: int = 50,
-    offset: int = 0,
+    archive_db: Path, *, limit: int = 50, offset: int = 0, order: str = "newest", **filters: Any,
 ) -> list[dict[str, Any]]:
-    limit = max(1, min(limit, 200))
-    offset = max(0, offset)
-    where, params = search_conditions(
-        q=q,
-        feed_id=feed_id,
-        folder=folder,
-        starred=starred,
-        unread=unread,
-        date_from=date_from,
-        date_to=date_to,
-    )
-
-    sql = f"""
-        SELECT
-            a.articleID, a.feedID, a.title, a.url, a.externalURL, a.summary,
-            a.imageURL, a.bannerImageURL, a.datePublished, a.dateModified,
-            SUBSTR(COALESCE(NULLIF(a.summary, ''), NULLIF(a.contentText, ''),
-                NULLIF(a.markdown, ''), a.contentHTML), 1, 1600) AS preview_source,
-            s.read, s.starred, s.dateArrived,
-            f.display_name AS feedTitle, f.feedURL, f.folder_path,
-            m.created_at, m.updated_at, m.last_seen_at, m.source_deleted_at
-        FROM articles a
-        LEFT JOIN statuses s ON s.articleID = a.articleID
-        LEFT JOIN archive_feeds f ON f.feedID = a.feedID
-        LEFT JOIN archive_article_meta m ON m.articleID = a.articleID
-        WHERE {' AND '.join(where)}
-        ORDER BY COALESCE(a.datePublished, s.dateArrived, 0) DESC, a.articleID DESC
-        LIMIT ? OFFSET ?
-    """
-    params.extend([limit, offset])
-
-    conn = connect_readonly(archive_db)
-    try:
-        try:
-            rows = conn.execute(sql, params).fetchall()
-        except sqlite3.OperationalError:
-            if not q.strip():
-                raise
-            fallback_where, fallback_params = fallback_search_where(where, params, q)
-            fallback_sql = sql.replace(
-                "WHERE " + " AND ".join(where),
-                "WHERE " + " AND ".join(fallback_where),
-            )
-            rows = conn.execute(fallback_sql, fallback_params).fetchall()
-        items = [dict(row) for row in rows]
-        for item in items:
-            item["excerpt"] = html_to_text(item.pop("preview_source"))[:240]
-        return items
-    finally:
-        conn.close()
+    return _search_rows(archive_db, filters, limit=max(1, min(limit, 200)), offset=max(0, offset), order=order).items
 
 
-def count_articles(
-    archive_db: Path,
-    *,
-    q: str = "",
-    feed_id: str | None = None,
-    folder: str | None = None,
-    starred: bool | None = None,
-    unread: bool | None = None,
-    date_from: str | None = None,
-    date_to: str | None = None,
-) -> int:
-    where, params = search_conditions(
-        q=q,
-        feed_id=feed_id,
-        folder=folder,
-        starred=starred,
-        unread=unread,
-        date_from=date_from,
-        date_to=date_to,
-    )
-    sql = f"""
-        SELECT COUNT(*) AS total
-        FROM articles a
-        LEFT JOIN statuses s ON s.articleID = a.articleID
-        LEFT JOIN archive_feeds f ON f.feedID = a.feedID
-        LEFT JOIN archive_article_meta m ON m.articleID = a.articleID
-        WHERE {' AND '.join(where)}
-    """
-
-    conn = connect_readonly(archive_db)
-    try:
-        try:
-            return int(conn.execute(sql, params).fetchone()["total"])
-        except sqlite3.OperationalError:
-            if not q.strip():
-                raise
-            fallback_where, fallback_params = fallback_search_where(where, params, q)
-            fallback_sql = sql.replace(
-                "WHERE " + " AND ".join(where),
-                "WHERE " + " AND ".join(fallback_where),
-            )
-            return int(conn.execute(fallback_sql, fallback_params).fetchone()["total"])
-    finally:
-        conn.close()
+def count_articles(archive_db: Path, **filters: Any) -> int:
+    return _search_rows(archive_db, filters, limit=0).total
 
 
 def search_articles_page(
-    archive_db: Path,
-    *,
-    q: str = "",
-    feed_id: str | None = None,
-    folder: str | None = None,
-    starred: bool | None = None,
-    unread: bool | None = None,
-    date_from: str | None = None,
-    date_to: str | None = None,
-    page: int = 1,
-    page_size: int = 50,
+    archive_db: Path, *, page: int = 1, page_size: int = 50, order: str = "newest",
+    locate: str | None = None, **filters: Any,
 ) -> dict[str, Any]:
     page = max(1, page)
     page_size = max(10, min(page_size, 200))
-    filters = {
-        "q": q,
-        "feed_id": feed_id,
-        "folder": folder,
-        "starred": starred,
-        "unread": unread,
-        "date_from": date_from,
-        "date_to": date_to,
-    }
-    total = count_articles(archive_db, **filters)
-    pages = max(1, (total + page_size - 1) // page_size)
-    page = min(page, pages)
-    items = search_articles(archive_db, limit=page_size, offset=(page - 1) * page_size, **filters)
+    result = _search_rows(
+        archive_db, filters, limit=page_size, offset=(page - 1) * page_size,
+        order=order, clamp=True, locate=locate,
+    )
     return {
-        "items": items,
-        "page": page,
+        "items": result.items,
+        "page": result.offset // page_size + 1,
         "page_size": page_size,
-        "total": total,
-        "pages": pages,
+        "total": result.total,
+        "pages": max(1, (result.total + page_size - 1) // page_size),
     }
 
 
