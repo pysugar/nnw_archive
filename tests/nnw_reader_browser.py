@@ -274,7 +274,7 @@ def check_pkm(context, pkm_root, output, bookmark, note, permalink, errors, rece
         (vault / "Notes").mkdir(parents=True)
         (vault / "Notes" / "example.md").write_text(note, encoding="utf-8")
         state = State(root / "state", workspace)
-        with make_server(workspace, Gateway(""), 0, vault=Vault(vault, state)) as server:
+        with make_server(workspace, Gateway(""), 0, state=state, vault=Vault(vault, state)) as server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             page = context.new_page()
@@ -285,7 +285,7 @@ def check_pkm(context, pkm_root, output, bookmark, note, permalink, errors, rece
                 page.goto(url + "/#/today")
                 for duplicate in (False, True):
                     page.locator("#capture-input").fill(bookmark)
-                    expect(page.locator("#capture-kind")).to_have_text("收藏")
+                    expect(page.locator("#capture-kind [aria-pressed=true]")).to_have_text("收藏")
                     with page.expect_response(url + "/api/items") as response:
                         page.locator("#capture-input").press("Enter")
                     data = response.value.json()
@@ -293,6 +293,7 @@ def check_pkm(context, pkm_root, output, bookmark, note, permalink, errors, rece
                     expect(page.locator("#capture-input")).to_have_value("")
                 assert len(list((vault / "Bookmarks").glob("*.md"))) == 1
                 page.goto(url + "/#/library/bookmarks")
+                page.locator("#article-list a").click()
                 expect(page.locator("#bookmark-detail h2")).to_contain_text("为长期阅读")
                 expect(page.locator("#bookmark-detail .md-prose")).to_contain_text("保存不是终点")
                 expect(page.locator("#bookmark-detail a.primary")).to_have_attribute("href", "https://example.com/posts/85")
