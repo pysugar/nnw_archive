@@ -1,0 +1,42 @@
+/* The optional status row takes no space until an article has a capture attempt. */
+.reader:has(#capture-feedback:not([hidden])) { grid-template-rows: auto auto minmax(0,1fr); }
+#capture-feedback {
+  display: flex; align-items: center; gap: 12px; padding: 5px 16px 5px 24px;
+  background: var(--active); color: var(--accent); border-bottom: 1px solid var(--line);
+  font-size: 13px; line-height: 1.6;
+}
+#capture-message { flex: 1; overflow-wrap: anywhere; }
+#capture-feedback[data-tone="warning"] { color: var(--ink); background: var(--soft); }
+#capture-feedback[data-tone="error"] { color: var(--danger); background: var(--sidebar); }
+#capture-archive { flex: none; min-height: 32px; font-size: 13px; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+#capture-dismiss { min-width: 30px; min-height: 30px; }
+#capture-dismiss .icon { width: 15px; height: 15px; }
+#capture[aria-busy="true"] { opacity: .76; cursor: progress; }
+#capture-feedback[data-tone="running"] #capture-message::before {
+  content: ""; display: inline-block; width: 11px; height: 11px; vertical-align: -2px; margin-right: 8px;
+  border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%;
+}
+@media (prefers-reduced-motion: no-preference) {
+  #capture-feedback[data-tone="running"] #capture-message::before { animation: pkm-spin 1s linear infinite; }
+}
+@keyframes pkm-spin { to { transform: rotate(360deg); } }
+#capture-history { position: relative; color: var(--accent); }
+#capture-count { position: absolute; right: -1px; top: 0; font: 600 10px/16px system-ui; min-width: 16px; border-radius: 8px; color: var(--panel); background: var(--accent); }
+#capture-list { margin: 0; padding: 0; list-style: none; }
+#capture-list li { padding: 12px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+#capture-list li:last-child { padding-bottom: 0; }
+#capture-list button { display: block; text-align: left; font-weight: 600; line-height: 1.5; }
+#capture-list button:hover { text-decoration: underline; text-underline-offset: 3px; }
+#capture-list span { display: block; font-size: 13px; margin-top: 4px; color: var(--accent); }
+#capture-list [data-tone="warning"] span { color: var(--muted); }
+#capture-list [data-tone="error"] span { color: var(--danger); }
+@media (max-width: 760px) {
+  #capture-feedback { padding: 5px 9px 5px 14px; gap: 8px; font-size: 12px; }
+  #capture-archive { font-size: 12px; }
+  #capture-dismiss { min-width: 28px; }
+  #capture-log { padding: 16px; }
+}
+@media (max-width: 500px) {
+  .app-header:has(#capture-history:not([hidden])) .archive-stats { display: none; }
+  #capture-history { margin-left: auto; }
+}

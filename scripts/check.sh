@@ -16,7 +16,8 @@ export UV_CACHE_DIR="${UV_CACHE_DIR:-/tmp/uv-cache}"
 PYTHON="${NNW_ARCHIVE_PYTHON:-python3}"
 uv run --no-project "$PYTHON" -m compileall -q src tests prototypes
 uv run --no-project "$PYTHON" -m unittest discover -s tests -t . -p 'test_*.py'
-node --check src/nnw_archive/static/app.js
-node --check src/nnw_archive/static/reader.js
+for script in src/nnw_archive/static/*.js; do
+  node --check "$script"
+done
 NNW_ARCHIVE_PYTHON="$PYTHON" bin/nnw_archive --help > /dev/null
 printf '[ok] nnw_archive checks passed\n'

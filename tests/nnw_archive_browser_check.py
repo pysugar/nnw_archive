@@ -16,18 +16,20 @@ from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
 from flask import request
 from playwright.sync_api import expect, sync_playwright
 from werkzeug.serving import WSGIRequestHandler, make_server
 
+from nnw_archive.webapp import create_app
+from tests.nnw_reader_browser import check_reader_flows
 from tests.test_nnw_archive import (
     create_feed_settings_db,
     create_opml,
     create_source_db,
-    nnw_archive as core,
 )
-from nnw_archive.webapp import create_app
+from tests.test_nnw_archive import nnw_archive as core
 
 
 class QuietHandler(WSGIRequestHandler):
@@ -56,16 +58,23 @@ def create_fixture(root: Path) -> Path:
       <blockquote><p>保存不是终点。能够轻松地找回、重读和理解，才是归档的意义。</p></blockquote>
       <p>从 <a href="../notes">一篇笔记</a> 开始，给未来的自己留下一条清晰的线索。</p>
       <h2>简单、可靠，也足够耐心</h2><ul><li>内容始终在眼前，不被界面打断。</li><li>每一次切换，都从文章开头开始。</li><li>保留上下文，也保留重新发现的可能。</li></ul>
-      <pre><code>archive.search(query="ideas", page=1)</code></pre>
-      <table><thead><tr><th>习惯</th><th>价值</th></tr></thead><tbody><tr><td>持续阅读</td><td>建立联系</td></tr><tr><td>定期重读</td><td>发现变化</td></tr></tbody></table>
+      <pre><code>archive.search(query="ideas", page=1)\n\n\n# End of example</code></pre>
+      <table><caption>阅读记录</caption><thead><tr><th>习惯</th><th>价值</th></tr></thead><tbody><tr><td>持续阅读</td><td>建立联系</td></tr><tr><td>定期重读</td><td>发现变化</td></tr></tbody></table>
     """
     unsafe = """<script>top.__feedScriptRan = true;</script><style>body{display:none}</style>
       <meta http-equiv="refresh" content="0;url=https://example.com/redirect">
       <iframe src="https://example.com/embed"></iframe><p onclick="alert(1)">安全正文</p>
       <a href="javascript:alert(1)">不安全链接</a>"""
     with closing(sqlite3.connect(source)) as conn, conn:
+        conn.execute("ALTER TABLE articles ADD COLUMN attachments TEXT")
         for i in range(1, 86):
             body = rich_body + ("<p>" + paragraph + "</p>") * (65 if i % 2 else 2)
+            if i == 82:
+                body = "<p>长文开头</p>" + ("<p>" + paragraph + "</p>") * 250 + "<p>长文最后一段，完整收录</p>"
+            if i == 81:
+                body = "<p>这是一条仅有本地链接的历史记录。</p>"
+            if i == 80:
+                body = "<p>A good notebook helps you revisit an idea long after the original page is gone.</p>"
             if i == 85:
                 body += unsafe + """
                   <img alt="primary fallback" src="https://images.example.test/blocked.png" data-src="https://images.example.test/fallback.png">
@@ -80,16 +89,22 @@ def create_fixture(root: Path) -> Path:
                  "一个好的阅读空间，不只是收藏文章的地方，也是让想法慢慢生长的地方。", f"https://example.com/posts/{i}", 1_760_000_000 + i * 86400),
             )
             conn.execute("INSERT INTO statuses VALUES(?,?,?,?)", (f"story-{i:03}", i % 2, int(i % 5 == 0), 1_760_000_000 + i * 86400))
+        conn.execute("UPDATE articles SET url='javascript:void(0)', attachments='malformed' WHERE articleID='story-081'")
+        conn.execute("UPDATE articles SET attachments=? WHERE articleID='story-085'", (json.dumps([
+            {"url": "../podcast/reading.mp3", "mimeType": "audio/mpeg", "sizeInBytes": 1572864},
+            {"url": "javascript:alert(1)"}, {"url": "https://hidden:password@example.test/secret"}, None,
+        ]),))
     core.sync_archive(source_db=source, archive_db=archive, feed_metadata_path=root / "missing.plist")
     with closing(sqlite3.connect(archive)) as conn, conn:
         conn.execute("UPDATE archive_feeds SET display_name = 'The Reading Room', folder_path = '阅读与设计'")
+        conn.execute("UPDATE archive_article_meta SET source_deleted_at='2026-01-01' WHERE articleID IN ('story-081','story-082')")
     return archive
 
 
-def run_checks(base_url: str, output: Path, channel: str) -> list[str]:
+def run_checks(base_url: str, output: Path, channel: str, pkm_root: Path | None, receiver_path: Path) -> list[str]:
     checks: list[str] = []
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, channel=channel or None)
+        browser = playwright.chromium.launch(headless=True, channel=channel or None, chromium_sandbox=True)
         context = browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="light")
         # External feed resources must not contact real websites during a regression run.
         def route_request(route):
@@ -178,12 +193,14 @@ def run_checks(base_url: str, output: Path, channel: str) -> list[str]:
         checks.append("font size and synchronized dark theme preserve reading position")
 
         page.locator("#next").click()
-        expect(page.locator("#page-label")).to_have_text("2 / 2")
+        expect(page.locator("#page-number")).to_have_value("2")
+        expect(page.locator("#page-total")).to_have_text("/ 2")
         expect(page.locator(".item")).to_have_count(36)
         assert page.locator("#results").evaluate("element => element.scrollTop") == 0
         expect(page.locator("#article-frame")).to_be_hidden()
         page.locator("#starred").click()
-        expect(page.locator("#page-label")).to_have_text("1 / 1")
+        expect(page.locator("#page-number")).to_have_value("1")
+        expect(page.locator("#page-total")).to_have_text("/ 1")
         expect(page.locator("#result-count")).to_have_text("17 篇文章")
         page.locator("#unread").click()
         expect(page.locator("#result-count")).to_have_text("8 篇文章")
@@ -259,6 +276,8 @@ def run_checks(base_url: str, output: Path, channel: str) -> list[str]:
         expect(page.locator("#date-to")).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         checks.append("mobile reader, return-to-list scroll preservation and 320px filters")
+        page.close()
+        check_reader_flows(context, base_url, output, checks, errors, pkm_root, receiver_path)
         assert not errors, errors
         checks.append("no uncaught browser errors")
         browser.close()
@@ -269,11 +288,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, default=Path("/tmp/nnw-archive-browser-check"))
     parser.add_argument("--channel", default="chrome", help="Installed Playwright browser channel; use an empty string for bundled Chromium.")
+    parser.add_argument("--pkm-root", type=Path, help="Optional PKM engine directory for an isolated Vault round trip.")
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="nnw-browser-") as tmpdir:
         archive = create_fixture(Path(tmpdir))
-        app = create_app(archive)
+        app = create_app(archive, pkm_transport="socket")
 
         @app.before_request
         def delay_old_requests():
@@ -284,7 +304,8 @@ def main() -> None:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            checks = run_checks(f"http://127.0.0.1:{server.server_port}", args.output_dir, args.channel)
+            checks = run_checks(f"http://127.0.0.1:{server.server_port}", args.output_dir, args.channel,
+                                args.pkm_root, app.extensions["pkm_receiver"].path)
             payload = {"status": "PASS", "checks": checks}
             (args.output_dir / "results.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             print(json.dumps(payload, ensure_ascii=False, indent=2))

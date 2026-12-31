@@ -775,8 +775,12 @@ class NetNewsWireArchiveTests(unittest.TestCase):
             source, archive, settings, opml = self.make_fixture(tmpdir)
             self.sync(source, archive, settings, opml, "2026-01-01T00:00:00Z")
             client = create_app(archive).test_client()
-            self.assertIn(b'lang="zh-CN"', client.get("/").data)
-            for path in ["/static/app.js", "/static/style.css"]:
+            html = client.get("/").data
+            self.assertIn(b'lang="zh-CN"', html)
+            self.assertIn(b'<script type="module"', html)
+            self.assertIn(b'id="pkm-dialog"', html)
+            for path in ["/static/app.js", "/static/article.js", "/static/pkm.js", "/static/capture.js",
+                         "/static/reader.js", "/static/style.css"]:
                 response = client.get(path)
                 self.assertEqual(response.status_code, 200)
                 response.close()
